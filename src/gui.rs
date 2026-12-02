@@ -79,30 +79,72 @@ pub const CONTENT_TYPES: &[(&str, &str, &str, bool)] = &[
     ("插件", "plugin", "plugins", true),
 ];
 
+const MODRINTH_SEARCH_URL: &str = "https://api.modrinth.com/v2/search";
+/// MCIM（mod.mcimirror.top，PCL2/HMCL 同款社区中文翻译索引）：
+/// 官方搜索对中文关键词命中率极低，且官方/MCIM 带 versions 过滤后中文基本归零。
+const MCIM_SEARCH_BASE: &str = "https://mod.mcimirror.top";
+
+/// 查询是否包含 CJK 表意文字（含扩展 A 与兼容表意区）。
+fn contains_cjk(query: &str) -> bool {
+    query.chars().any(|c| {
+        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
+    })
+}
+
 pub async fn modrinth_search(
     client: &reqwest::Client,
     ptype: &str,
     query: &str,
     mc: &str,
 ) -> Result<Vec<MSearchHit>, String> {
-    let mut facets = format!("[[\"project_type:{ptype}\"]]");
-    if !mc.is_empty() {
-        facets = format!("[[\"project_type:{ptype}\"],[\"versions:{mc}\"]]");
+    let facets_pt = format!("[[\"project_type:{ptype}\"]]");
+    let facets_full = if mc.is_empty() {
+        facets_pt.clone()
+    } else {
+        format!("[[\"project_type:{ptype}\"],[\"versions:{mc}\"]]")
+    };
+    // 候选按命中率排序：中文 → MCIM(仅类型过滤) → 官方(类型+版本) → 官方(仅类型)；
+    // 英文 → 官方(类型+版本) → 官方(仅类型)。返回空条的候选自动换下一个。
+    let mut cands: Vec<(&str, &str)> = Vec::new();
+    if contains_cjk(query) {
+        cands.push((MCIM_SEARCH_BASE, &facets_pt));
     }
-    let url = format!(
-        "https://api.modrinth.com/v2/search?limit=20&index=downloads&query={}&facets={}",
-        urlencoding_lite(query),
-        facets
-    );
-    let v: serde_json::Value = client
-        .get(&url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Modrinth 搜索：{e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("{e}"))?;
+    if !mc.is_empty() {
+        cands.push((MODRINTH_SEARCH_URL, &facets_full));
+    }
+    cands.push((MODRINTH_SEARCH_URL, &facets_pt));
+
+    let mut last = String::new();
+    for (base, facets) in &cands {
+        let url = format!(
+            "{base}/search?limit=20&index=downloads&query={}&facets={}",
+            urlencoding_lite(query),
+            urlencoding_lite(facets)
+        );
+        let host = base.split('/').nth(2).unwrap_or(base);
+        let req = client.get(&url).timeout(std::time::Duration::from_secs(15));
+        match req.send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(resp) => match resp.json::<serde_json::Value>().await {
+                    Ok(v) => {
+                        let hits = parse_hits(&v);
+                        if !hits.is_empty() {
+                            return Ok(hits);
+                        }
+                        last = format!("{host} 返回 0 条");
+                    }
+                    Err(e) => last = format!("{host} 解析失败：{e}"),
+                },
+                Err(e) => last = format!("{host}：{e}"),
+            },
+            Err(e) => last = format!("{host}：{e}"),
+        }
+    }
+    println!("内容库搜索无结果（{query}）：{last}");
+    Ok(Vec::new())
+}
+
+fn parse_hits(v: &serde_json::Value) -> Vec<MSearchHit> {
     let mut out = Vec::new();
     if let Some(hits) = v.get("hits").and_then(|x| x.as_array()) {
         for h in hits {
@@ -118,7 +160,7 @@ pub async fn modrinth_search(
             });
         }
     }
-    Ok(out)
+    out
 }
 
 pub async fn modrinth_download(
